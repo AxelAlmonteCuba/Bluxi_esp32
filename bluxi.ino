@@ -11,17 +11,27 @@
 #define REFERENCE_URL "https://bluxi-17f34-default-rtdb.firebaseio.com/"
 #define LED_BUILTIN 8
 
+// --- CONFIGURACIÓN DE FILTRADO BLE ---
+// Umbral mínimo de RSSI en dBm.
+// Señales por debajo de -70 dBm (ej: -75, -80, etc.) se ignoran por ser débiles/lejanas.
+const int RSSI_UMBRAL = -70;
+
 WiFiManager wm;
 
 #define ENDIAN_CHANGE_U16(x) ((((x) & 0xFF00) >> 8) + (((x) & 0xFF) << 8))
 
 String firebaseBaseURL = "https://bluxi-17f34-default-rtdb.firebaseio.com/devices/";
 
-int scanTime = 5 * 1000; // In milliseconds
+int scanTime = 5 * 1000; // En milisegundos (5 segundos)
 NimBLEScan* pBLEScan;
 
-// Variable global para almacenar el último minor detectado
-volatile int ultimoMinor = -1;
+// Variables para capturar el mejor beacon (señal más fuerte >= RSSI_UMBRAL) en cada ciclo de escaneo
+volatile int mejorMinorEnEscaneo = -1;
+volatile int mejorRssiEnEscaneo = -999;
+
+// Registro del último beacon subido exitosamente a Firebase
+// Se inicializa en -1 para garantizar que el primer beacon detectado sea subido como "nuevo"
+int ultimoMinorSubido = -1;
 
 // Configuración NTP
 const char* ntpServer = "pool.ntp.org";
@@ -75,51 +85,55 @@ String obtenerHora() {
 class ScanCallbacks : public NimBLEScanCallbacks {
   
   void onResult(const NimBLEAdvertisedDevice* advertisedDevice) override {
-    if (advertisedDevice->haveName()) {
-      Serial.print("Device name: ");
-      Serial.println(advertisedDevice->getName().c_str());
-      Serial.println("");
+    int rssi = advertisedDevice->getRSSI();
+
+    // 1. FILTRO DE RSSI:
+    // Si la potencia de señal es menor a -70 dBm (ej: -71, -85), se ignora de inmediato.
+    if (rssi < RSSI_UMBRAL) {
+      return;
     }
 
-    if (advertisedDevice->haveManufacturerData() == true) {
+    if (advertisedDevice->haveManufacturerData()) {
       std::string strManufacturerData = advertisedDevice->getManufacturerData();
+      int minorDetectado = -1;
       
-      // Detectar iBeacon (Apple formato)
-      if (strManufacturerData.length() == 25 && strManufacturerData[0] == 0x4C && strManufacturerData[1] == 0x00) {
-        Serial.println("Found an iBeacon!");
+      // 2. DETECCIÓN iBeacon (Estándar Apple: 0x4C 0x00 0x02 0x15)
+      // Se validan los bytes 2 y 3 para evitar falsos positivos con otros dispositivos Apple (AirPods, etc.)
+      if (strManufacturerData.length() >= 25 &&
+          (uint8_t)strManufacturerData[0] == 0x4C && 
+          (uint8_t)strManufacturerData[1] == 0x00 &&
+          (uint8_t)strManufacturerData[2] == 0x02 && 
+          (uint8_t)strManufacturerData[3] == 0x15) {
+
         NimBLEBeacon oBeacon = NimBLEBeacon();
         oBeacon.setData(reinterpret_cast<const uint8_t*>(strManufacturerData.data()), strManufacturerData.length());
         
         uint16_t minor = ENDIAN_CHANGE_U16(oBeacon.getMinor());
-        ultimoMinor = (int)minor;
-        
-        Serial.printf("iBeacon Frame\n");
-        Serial.printf("ID: %04X Major: %d Minor: %d UUID: %s Power: %d\n",
-                      oBeacon.getManufacturerId(),
-                      ENDIAN_CHANGE_U16(oBeacon.getMajor()),
-                      minor,
-                      oBeacon.getProximityUUID().toString().c_str(),
-                      oBeacon.getSignalPower());
+        minorDetectado = (int)minor;
+
+        Serial.printf("📍 iBeacon válido -> Minor: %d | RSSI: %d dBm (Umbral: %d dBm)\n",
+                      minorDetectado, rssi, RSSI_UMBRAL);
       }
       
-      // Detectar AltBeacon (formato alternativo)
-      if (strManufacturerData.length() >= 25) {
+      // 3. DETECCIÓN AltBeacon (Cabecera 0xBE 0xAC)
+      else if (strManufacturerData.length() >= 25) {
         const uint8_t* data = reinterpret_cast<const uint8_t*>(strManufacturerData.data());
         if (data[0] == 0xBE && data[1] == 0xAC) {
           uint16_t major = (data[18] << 8) | data[19];
           uint16_t minor = (data[20] << 8) | data[21];
-          
-          ultimoMinor = (int)minor;
-          
-          Serial.println("Found an AltBeacon!");
-          Serial.print("📡 AltBeacon -> major: ");
-          Serial.print(major);
-          Serial.print(" | minor: ");
-          Serial.println(minor);
+          minorDetectado = (int)minor;
+
+          Serial.printf("📡 AltBeacon válido -> Major: %d | Minor: %d | RSSI: %d dBm\n",
+                        major, minorDetectado, rssi);
         }
       }
-      
-      return;
+
+      // Si se detectó un beacon válido con señal >= RSSI_UMBRAL:
+      // Conservamos el que tenga la señal más fuerte (el más cercano) de este escaneo
+      if (minorDetectado != -1 && rssi > mejorRssiEnEscaneo) {
+        mejorRssiEnEscaneo = rssi;
+        mejorMinorEnEscaneo = minorDetectado;
+      }
     }
   }
 } scanCallbacks;
@@ -128,9 +142,10 @@ void setup() {
   Serial.begin(115200);
   Serial.println(F("----------------PULSERA BLUXI----------------"));
 
-  Serial.println(F("CONECTANDO A WIFI"));
+  pinMode(LED_BUILTIN, OUTPUT);
   digitalWrite(LED_BUILTIN, HIGH);
 
+  Serial.println(F("CONECTANDO A WIFI"));
   wm.autoConnect("AutoConnectAP", "password");
 
   while (WiFi.status() != WL_CONNECTED) {
@@ -162,7 +177,7 @@ void setup() {
     Serial.println(F("\n⚠️ No se pudo sincronizar la hora"));
   }
 
-  Serial.println(F("ESCANEADO BEACONS (iBeacon)..."));
+  Serial.println(F("INICIANDO ESCÁNER BLE..."));
 
   NimBLEDevice::init("Beacon-scanner");
   pBLEScan = NimBLEDevice::getScan();
@@ -173,46 +188,76 @@ void setup() {
 }
 
 void loop() {
-  NimBLEScanResults foundDevices = pBLEScan->getResults(scanTime, false);
-  Serial.println("----------------NUEVO ESCANEO----------------");
-  pBLEScan->clearResults(); // delete results scan buffer to release memory
-
-  // Subir datos a Firebase si hay WiFi y se detectó un beacon
-  if (WiFi.status() == WL_CONNECTED && ultimoMinor != -1) {
-    HTTPClient http;
-
-    String macKey = getMacKey();
-    String url = firebaseBaseURL + macKey + ".json";
-
-    String fechaActual = obtenerFecha();
-    String horaActual = obtenerHora();
-
-    // JSON con fecha y hora
-    String jsonData = "{";
-    jsonData += "\"direccionMac\":\"" + WiFi.macAddress() + "\",";
-    jsonData += "\"ultimo_Beacon_conectado\":" + String(ultimoMinor) + ",";
-    jsonData += "\"fecha\":\"" + fechaActual + "\",";
-    jsonData += "\"hora_de_conexion\":\"" + horaActual + "\"";
-    jsonData += "}";
-
-    http.begin(url);
-    http.addHeader("Content-Type", "application/json");
-    int code = http.PUT(jsonData);
-
-    if (code > 0) {
-      Serial.print("✅ PUT ");
-      Serial.print(code);
-      Serial.print(" -> ");
-      Serial.println(url);
-      Serial.println(jsonData);
-    } else {
-      Serial.print("❌ HTTP error: ");
-      Serial.println(code);
-    }
-    http.end();
+  // Verificar estado del WiFi
+  if (WiFi.status() != WL_CONNECTED) {
+    Serial.println("⚠️ WiFi desconectado, intentando reconectar...");
+    WiFi.reconnect();
   }
-  else {
-    Serial.println(ultimoMinor);
+
+  // Reiniciar candidatos para el nuevo ciclo de escaneo
+  mejorMinorEnEscaneo = -1;
+  mejorRssiEnEscaneo = -999;
+
+  Serial.println("\n----------------NUEVO ESCANEO BLE----------------");
+  // Ejecutar escaneo BLE durante el tiempo configurado (bloquea scanTime ms)
+  NimBLEScanResults foundDevices = pBLEScan->getResults(scanTime, false);
+  pBLEScan->clearResults(); // Liberar memoria del buffer de escaneo
+
+  // EVALUAR RESULTADO DEL ESCANEO:
+  if (mejorMinorEnEscaneo != -1) {
+    Serial.printf("🎯 Mejor beacon detectado en ciclo: Minor %d (RSSI: %d dBm)\n",
+                  mejorMinorEnEscaneo, mejorRssiEnEscaneo);
+
+    // CONDICIÓN CRÍTICA: ¿Es un beacon NUEVO (diferente al último subido)?
+    if (mejorMinorEnEscaneo != ultimoMinorSubido) {
+      Serial.printf("✨ ¡NUEVO BEACON DETECTADO! (Anterior: %d -> Nuevo: %d)\n",
+                    ultimoMinorSubido, mejorMinorEnEscaneo);
+
+      if (WiFi.status() == WL_CONNECTED) {
+        HTTPClient http;
+
+        String macKey = getMacKey();
+        String url = firebaseBaseURL + macKey + ".json";
+
+        String fechaActual = obtenerFecha();
+        String horaActual = obtenerHora();
+
+        // JSON con el nuevo beacon, RSSI, fecha y hora
+        String jsonData = "{";
+        jsonData += "\"direccionMac\":\"" + WiFi.macAddress() + "\",";
+        jsonData += "\"ultimo_Beacon_conectado\":" + String(mejorMinorEnEscaneo) + ",";
+        jsonData += "\"rssi\":" + String(mejorRssiEnEscaneo) + ",";
+        jsonData += "\"fecha\":\"" + fechaActual + "\",";
+        jsonData += "\"hora_de_conexion\":\"" + horaActual + "\"";
+        jsonData += "}";
+
+        http.begin(url);
+        http.addHeader("Content-Type", "application/json");
+        int code = http.PUT(jsonData);
+
+        if (code > 0) {
+          Serial.printf("✅ Subida exitosa a Firebase (Código HTTP %d)\n", code);
+          Serial.print("   URL: ");
+          Serial.println(url);
+          Serial.print("   Data: ");
+          Serial.println(jsonData);
+          
+          // Actualizamos el último minor subido para evitar reenvíos innecesarios
+          ultimoMinorSubido = mejorMinorEnEscaneo;
+        } else {
+          Serial.printf("❌ Error HTTP al subir a Firebase: %d\n", code);
+        }
+        http.end();
+      } else {
+        Serial.println("❌ Error: No hay conexión WiFi para subir a Firebase.");
+      }
+    } else {
+      // El beacon detectado es el mismo que ya se subió previamente
+      Serial.printf("ℹ️ Beacon Minor %d sigue en rango. No se reenvía a Firebase (evita spam).\n",
+                    mejorMinorEnEscaneo);
+    }
+  } else {
+    Serial.println("🔍 Ningún beacon detectado con RSSI >= -70 dBm en este ciclo.");
   }
 
   delay(2000);
